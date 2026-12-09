@@ -41,10 +41,14 @@ export interface QuotationFormData {
 
 export type QuotationFieldErrors = Partial<Record<keyof QuotationFormData, string>>;
 
+export const GOOGLE_SHEETS_WEBHOOK_URL =
+  'https://script.google.com/macros/s/AKfycbwmwR-JNDHgKmWlAoT-yAKESwOiU1NFo1M_T9mhgbMjAJgMj8dSck5flARKJaOs9gJK/exec';
+
 export interface QuotationSubmissionSuccess {
   ok: true;
   referenceId: string;
   receivedAt: string;
+  sheetSynced?: boolean;
   quotation: QuotationFormData & { formattedPhone: string };
 }
 

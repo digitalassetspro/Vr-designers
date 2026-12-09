@@ -5,6 +5,7 @@ import path from 'node:path';
 import express, { type Request, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import {
+  GOOGLE_SHEETS_WEBHOOK_URL,
   formatWithIndiaCode,
   sanitizeQuotationPayload,
   validateQuotationPayload,
@@ -24,8 +25,7 @@ const ALLOWED_APPS_SCRIPT_HOSTS = new Set([
 ]);
 
 // Verified public Apps Script Web App endpoint for the VR Designers Leads Sheet
-const VERIFIED_APPS_SCRIPT_URL =
-  'https://script.google.com/macros/s/AKfycbwmwR-JNDHgKmWlAoT-yAKESwOiU1NFo1M_T9mhgbMjAJgMj8dSck5flARKJaOs9gJK/exec';
+const VERIFIED_APPS_SCRIPT_URL = GOOGLE_SHEETS_WEBHOOK_URL;
 
 // Basic in-memory sliding window rate limit per client IP
 const RATE_WINDOW_MS = 15 * 60 * 1000;
@@ -131,7 +131,7 @@ async function forwardLeadToGoogleSheet(
       headers,
       body: method === 'POST' ? serializedBody : undefined,
       redirect: 'manual',
-      signal: AbortSignal.timeout(9000),
+      signal: AbortSignal.timeout(15000),
     });
 
     if (res.status >= 300 && res.status < 400) {
@@ -173,18 +173,26 @@ async function forwardLeadToGoogleSheet(
 
     const text = await res.text().catch(() => '');
     const trimmed = text.trim();
-    if (trimmed.startsWith('{')) {
-      try {
-        const parsed = JSON.parse(trimmed) as { ok?: boolean; error?: string };
-        if (parsed.ok === false) {
-          return {
-            synced: false,
-            reason: parsed.error || 'Google Apps Script reported an execution error.',
-          };
-        }
-      } catch {
-        // Ignore non-JSON body when HTTP status is 2xx
+    if (!trimmed.startsWith('{')) {
+      return {
+        synced: false,
+        reason: 'Google Apps Script returned an unexpected non-JSON response.',
+      };
+    }
+
+    try {
+      const parsed = JSON.parse(trimmed) as { ok?: boolean; error?: string };
+      if (parsed.ok !== true) {
+        return {
+          synced: false,
+          reason: parsed.error || 'Google Apps Script reported an execution error.',
+        };
       }
+    } catch {
+      return {
+        synced: false,
+        reason: 'Could not parse JSON confirmation from Google Apps Script.',
+      };
     }
 
     return { synced: true };
@@ -292,6 +300,17 @@ async function startServer() {
         formattedPhone,
       },
     });
+  });
+
+  // Ensure malformed JSON or unexpected errors on /api/* always return JSON rather than HTML
+  app.use('/api', (err: unknown, _req: Request, res: Response, _next: express.NextFunction) => {
+    console.error('API route error:', err instanceof Error ? err.message : err);
+    if (!res.headersSent) {
+      res.status(400).json({
+        ok: false,
+        message: 'Invalid request received. Please check your details and try again.',
+      });
+    }
   });
 
   if (IS_PRODUCTION) {

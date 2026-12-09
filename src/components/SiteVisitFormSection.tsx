@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useState } from 'react';
+import { type FormEvent, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowDown,
@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import {
   CONSTRUCTION_BUDGET_OPTIONS,
+  GOOGLE_SHEETS_WEBHOOK_URL,
   PLOT_SIZE_RANGES,
   START_TIMELINE_OPTIONS,
   type ConstructionBudgetOption,
@@ -19,6 +20,7 @@ import {
   type QuotationFormData,
   type QuotationSubmissionError,
   type QuotationSubmissionSuccess,
+  formatWithIndiaCode,
   normalizeIndianPhone,
   sanitizeQuotationPayload,
   validateQuotationPayload,
@@ -57,6 +59,7 @@ export function SiteVisitFormSection({
   const [submitStatus, setSubmitStatus] = useState<'idle' | 'submitting' | 'success' | 'error'>('idle');
   const [serverError, setServerError] = useState<string | null>(null);
   const [confirmation, setConfirmation] = useState<QuotationSubmissionSuccess | null>(null);
+  const formCardRef = useRef<HTMLDivElement | null>(null);
 
   // Redirect visual cue state: idle -> attention (animated red) -> engaged (encouraging green)
   const [highlightState, setHighlightState] = useState<'idle' | 'attention' | 'engaged'>('idle');
@@ -157,6 +160,98 @@ export function SiteVisitFormSection({
     }
   };
 
+  const createClientReferenceId = () => {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    const d = String(now.getDate()).padStart(2, '0');
+    const bytes = new Uint8Array(2);
+    window.crypto.getRandomValues(bytes);
+    const suffix = Array.from(bytes, (b) => b.toString(16).padStart(2, '0'))
+      .join('')
+      .toUpperCase();
+    return `VR-${y}${m}${d}-${suffix}`;
+  };
+
+  const submitDirectlyToGoogleSheet = async (
+    prepared: QuotationFormData,
+    existingRefId?: string,
+    existingReceivedAt?: string,
+  ): Promise<QuotationSubmissionSuccess> => {
+    const referenceId = existingRefId || createClientReferenceId();
+    const receivedAt = existingReceivedAt || new Date().toISOString();
+    const submittedAt = new Date(receivedAt).toLocaleString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    });
+    const formattedPhone = formatWithIndiaCode(prepared.phoneNumber);
+
+    const record = {
+      referenceId,
+      receivedAt,
+      submittedAt,
+      fullName: prepared.fullName,
+      phoneNumber: formattedPhone,
+      plotSizeRange: prepared.plotSizeRange,
+      plotLocation: prepared.plotLocation,
+      constructionBudget: prepared.constructionBudget,
+      planningToStart: prepared.planningToStart,
+      sourceNote: prepared.sourceNote || 'Website Instant Quotation Form',
+    };
+
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 16000);
+
+    try {
+      const sheetRes = await fetch(GOOGLE_SHEETS_WEBHOOK_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'text/plain;charset=utf-8',
+        },
+        body: JSON.stringify(record),
+        signal: controller.signal,
+      });
+
+      if (!sheetRes.ok) {
+        throw new Error(`Sheet webhook responded with status ${sheetRes.status}`);
+      }
+
+      const text = await sheetRes.text().catch(() => '');
+      const trimmed = text.trim();
+      if (!trimmed.startsWith('{')) {
+        throw new Error('Unexpected non-JSON response from Google Sheet webhook');
+      }
+      const parsed = JSON.parse(trimmed) as { ok?: boolean; error?: string };
+      if (parsed.ok !== true) {
+        throw new Error(parsed.error || 'Google Sheet storage failed');
+      }
+
+      return {
+        ok: true,
+        referenceId,
+        receivedAt,
+        sheetSynced: true,
+        quotation: {
+          ...prepared,
+          formattedPhone,
+        },
+      };
+    } finally {
+      window.clearTimeout(timeoutId);
+    }
+  };
+
+  const completeSubmissionSuccess = (result: QuotationSubmissionSuccess) => {
+    setConfirmation(result);
+    setSubmitStatus('success');
+    setHighlightState('engaged');
+    setTooltipVisible(false);
+    window.requestAnimationFrame(() => {
+      formCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+  };
+
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setServerError(null);
@@ -172,39 +267,66 @@ export function SiteVisitFormSection({
     setFieldErrors({});
     setSubmitStatus('submitting');
 
+    let fallbackRefId: string | undefined;
+    let fallbackReceivedAt: string | undefined;
+
+    // 1. Primary path: submit via Express backend (/api/site-visit)
     try {
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 18000);
       const response = await fetch('/api/site-visit', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(prepared),
-      });
+        signal: controller.signal,
+      }).finally(() => window.clearTimeout(timeoutId));
 
-      const payload = (await response.json().catch(() => null)) as
-        | QuotationSubmissionSuccess
-        | QuotationSubmissionError
-        | null;
+      const contentType = response.headers.get('content-type') || '';
+      const payload = contentType.includes('application/json')
+        ? ((await response.json().catch(() => null)) as
+            | QuotationSubmissionSuccess
+            | QuotationSubmissionError
+            | null)
+        : null;
 
-      if (!response.ok || !payload || !payload.ok) {
-        if (payload && !payload.ok && payload.fieldErrors) {
+      // Handle genuine server validation or rate-limit errors immediately
+      if (payload && !payload.ok && (response.status === 400 || response.status === 429)) {
+        if (payload.fieldErrors) {
           setFieldErrors(payload.fieldErrors);
         }
-        setServerError(
-          (payload && !payload.ok && payload.message) ||
-            'We could not record your quotation request right now. Please try again or reach us directly on WhatsApp.',
-        );
+        setServerError(payload.message);
         setSubmitStatus('error');
         return;
       }
 
-      setConfirmation(payload);
-      setSubmitStatus('success');
-      setHighlightState('engaged');
-      setTooltipVisible(false);
+      // Backend saved AND confirmed Google Sheet sync
+      if (response.ok && payload && payload.ok && payload.sheetSynced) {
+        completeSubmissionSuccess(payload);
+        return;
+      }
+
+      // Backend saved locally, but Google Sheet sync didn't confirm -> preserve refId for direct sync
+      if (response.ok && payload && payload.ok) {
+        fallbackRefId = payload.referenceId;
+        fallbackReceivedAt = payload.receivedAt;
+      }
+    } catch {
+      // Backend unavailable (e.g. static preview or transient restart) -> continue to direct Google Sheet sync
+    }
+
+    // 2. Resilient fallback: submit directly to the integrated Google Apps Script Web App
+    try {
+      const sheetResult = await submitDirectlyToGoogleSheet(
+        prepared,
+        fallbackRefId,
+        fallbackReceivedAt,
+      );
+      completeSubmissionSuccess(sheetResult);
     } catch {
       setServerError(
-        'Unable to connect to the quotation service right now. Please retry or contact us directly on WhatsApp.',
+        'We could not save your quotation request to our sheet right now. Please try again in a moment or reach us directly on WhatsApp.',
       );
       setSubmitStatus('error');
     }
@@ -388,7 +510,7 @@ export function SiteVisitFormSection({
             )}
 
             {/* Animated Border Frame: Red (Attention) -> Green (User Engaged) -> Gold (Idle) */}
-            <div className={`transition-all duration-300 ${borderFrameClass}`}>
+            <div ref={formCardRef} className={`transition-all duration-300 ${borderFrameClass}`}>
               <div
                 onFocusCapture={handleUserCaughtClue}
                 className="rounded-2xl bg-[#FFFFFF] p-5 sm:p-8 shadow-sm"
@@ -414,20 +536,20 @@ export function SiteVisitFormSection({
                 {submitStatus === 'success' && confirmation ? (
                   <div className="py-3" role="status" aria-live="polite">
                     <div className="flex items-start gap-4">
-                      <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-emerald-700 text-[#FAF7F0]">
+                      <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-emerald-700 text-[#FAF7F0] shadow-xs">
                         <CheckCircle2 className="h-6 w-6" aria-hidden="true" />
                       </div>
                       <div>
-                        <p className="text-xs font-semibold tracking-[0.04em] text-emerald-700">
-                          Quotation Request Confirmed
+                        <p className="text-xs font-semibold uppercase tracking-[0.06em] text-emerald-700">
+                          Submitted &amp; Recorded Successfully
                         </p>
-                        <h3 className="mt-1 font-display text-2xl font-bold text-[#061B3A]">
-                          Thank you, {confirmation.quotation.fullName}
+                        <h3 className="mt-1 font-display text-2xl sm:text-[1.7rem] font-bold text-[#061B3A]">
+                          Thank You, {confirmation.quotation.fullName}!
                         </h3>
-                        <p className="mt-2 text-[0.95rem] leading-relaxed text-[#061B3A]/75">
-                          Your quotation details have been submitted successfully. Our Chennai
-                          construction specialist will contact you shortly with your personalised
-                          estimate.
+                        <p className="mt-2 text-[0.95rem] leading-relaxed text-[#061B3A]/78">
+                          Your quotation enquiry has been successfully submitted and saved. Our
+                          Chennai construction specialist will contact you shortly with your
+                          personalised home construction estimate.
                         </p>
                       </div>
                     </div>
@@ -435,8 +557,9 @@ export function SiteVisitFormSection({
                     {/* Submitted Details Summary */}
                     <div className="mt-6 rounded-xl border border-[#E5DEC9] bg-[#FAF7F0] p-5">
                       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5DEC9] pb-3.5">
-                        <span className="text-xs font-semibold text-[#061B3A]/65">
-                          Quotation Reference
+                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-800">
+                          <Check className="h-3.5 w-3.5 text-emerald-700" strokeWidth={2.5} aria-hidden="true" />
+                          <span>Quotation Reference</span>
                         </span>
                         <span className="font-display text-base font-bold tabular-nums text-[#061B3A]">
                           {confirmation.referenceId}
