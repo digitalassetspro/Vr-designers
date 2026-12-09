@@ -1,0 +1,6 @@
+{
+  "name": "VR Designers | Home Construction & Interior Designers",
+  "description": "Build your dream home with VR Designers. Complete home construction, premium interiors, material selection, external works and project handover. Book your free site visit and estimation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
